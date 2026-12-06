@@ -301,6 +301,18 @@ jobs:
               exit 1
             fi
           fi
+          # SUSFS eb82180 (2026-12-05) refactor left "p" undeclared in
+          # scripts/kallsyms.c: is_ignored_symbol() loops over
+          # ksu_susfs_prefixes without declaring it, so the host tool dies with
+          # "use of undeclared identifier 'p'". Declare it next to the list;
+          # self-disabling once upstream declares it.
+          if grep -q 'for (p = ksu_susfs_prefixes' "$WORK_DIR/common/scripts/kallsyms.c" 2>/dev/null \
+             && ! grep -qE 'const char \* ?const \*p;' "$WORK_DIR/common/scripts/kallsyms.c"; then
+            sed -i 's/^\([[:space:]]*\)static const char \* const ksu_susfs_prefixes\[\] = {/\1const char * const *p;\n&/' "$WORK_DIR/common/scripts/kallsyms.c"
+            grep -qE 'const char \* ?const \*p;' "$WORK_DIR/common/scripts/kallsyms.c" \
+              || { echo "ERROR: could not declare p for ksu_susfs_prefixes in scripts/kallsyms.c" >&2; exit 1; }
+            echo "kallsyms fixup: declared 'p' for ksu_susfs_prefixes (SUSFS eb82180)"
+          fi
           # ---- KernelSU preinit API drift guard --------------------------------
           # The 2026-10-19 SUSFS tip is synced with the official tiann/KernelSU:
           # its fs/exec.c block calls ksu_setup_preinit_file() and

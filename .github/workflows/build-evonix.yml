@@ -34,10 +34,6 @@ on:
         description: "NTSync driver (Wine/Proton sync primitives) + CONFIG_NTSYNC"
         type: boolean
         default: false
-      use_nethunter:
-        description: "Kali NetHunter kernel: 802.11 monitor/injection (RTL8821AU) + baseline (HID, TUN, mass storage)"
-        type: boolean
-        default: false
       use_bbg:
         description: "Baseband-Guard LSM + CONFIG_BBG (generic allowlist until rodin validated)"
         type: boolean
@@ -72,7 +68,6 @@ jobs:
       ds_commit: ${{ steps.ds.outputs.ds_commit }}
       nm_commit: ${{ steps.nm.outputs.nm_commit }}
       ntsync_commit: ${{ steps.ntsync.outputs.ntsync_commit }}
-      nethunter_commit: ${{ steps.nethunter.outputs.nethunter_commit }}
       bbg_commit: ${{ steps.bbg.outputs.bbg_commit }}
       bbg_allowlist: ${{ steps.bbg.outputs.bbg_allowlist }}
     steps:
@@ -637,260 +632,6 @@ jobs:
             esac
           done < "$NTSYNC_FRAG"
 
-      - name: Apply Kali NetHunter kernel (RTL8821AU WiFi + baseline, optional dispatch only)
-        id: nethunter
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.use_nethunter }}
-        run: |
-          set -euo pipefail
-          # Optional Kali NetHunter kernel scope. Kernel-side NetHunter is
-          # HID gadget + TUN + mass storage + a monitor/injection wireless
-          # stack. The GKI base already carries the first three (the
-          # committed evonix-nethunter.config repeats them so the toggle
-          # carries the whole checklist), so this step adds the missing
-          # piece: the RTL8821AU out-of-tree USB WiFi driver
-          # (morrownr/8821au-20210708, floating main tip resolved per build)
-          # for monitor mode + frame injection on RTL8811AU/RTL8821AU
-          # adapters (e.g. TP-Link 2357:011f, already in the driver's
-          # usb_intf.c table).
-          # Integration happens on the runner workspace copy only; the git
-          # tree stays clean (only the fragment is committed). Modules (=m):
-          # the fragment builds the 802.11 stack + driver as loadable modules
-          # so onboard WiFi keeps working (the AK3 zip ships only Image while
-          # vendor_dlkm stays stock) — the step registers the .kos in
-          # modules.bzl and a later gated step bundles them into the single AK3
-          # zip (manual insmod, no autoload, never into vendor_dlkm).
-          # (Same resolve-then-verify pattern as the steps above.)
-          NH_COMMIT="$(git ls-remote https://github.com/morrownr/8821au-20210708.git refs/heads/main | awk '{print $1; exit}')"
-          [[ "$NH_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: could not resolve 8821au tip" >&2; exit 1; }
-          echo "8821au tip: $NH_COMMIT"
-          echo "nethunter_commit=$NH_COMMIT" >> "$GITHUB_OUTPUT"
-          for i in 1 2 3 4 5; do rm -rf "$RUNNER_TEMP/rtl8821au" && git clone --depth=1 https://github.com/morrownr/8821au-20210708.git "$RUNNER_TEMP/rtl8821au" && break || sleep 5; done
-          [ -d "$RUNNER_TEMP/rtl8821au/.git" ] || { echo "ERROR: 8821au clone failed" >&2; exit 1; }
-          git -C "$RUNNER_TEMP/rtl8821au" fetch --depth=1 origin "$NH_COMMIT"
-          git -C "$RUNNER_TEMP/rtl8821au" checkout "$NH_COMMIT"
-          [ "$(git -C "$RUNNER_TEMP/rtl8821au" rev-parse HEAD)" = "$NH_COMMIT" ] || { echo "8821au pin mismatch" >&2; exit 1; }
-          # Upstream Makefile defaults target USB already (CONFIG_USB_HCI=y,
-          # CONFIG_RTL8821A=y, CONFIG_WIFI_MONITOR=y), so no source edits.
-          NH_DST="$WORK_DIR/common/drivers/net/wireless/rtl8821au"
-          rm -rf "$NH_DST"
-          mkdir -p "$NH_DST"
-          cp -a "$RUNNER_TEMP/rtl8821au/." "$NH_DST/"
-          rm -rf "$NH_DST/.git"
-          # Wire Kconfig + Makefile (in-tree kbuild entry points).
-          grep -q 'source "drivers/net/wireless/rtl8821au/Kconfig"' "$WORK_DIR/common/drivers/net/wireless/Kconfig" || \
-            sed -i 's|source "drivers/net/wireless/realtek/Kconfig"|source "drivers/net/wireless/realtek/Kconfig"\nsource "drivers/net/wireless/rtl8821au/Kconfig"|' "$WORK_DIR/common/drivers/net/wireless/Kconfig"
-          grep -q 'source "drivers/net/wireless/rtl8821au/Kconfig"' "$WORK_DIR/common/drivers/net/wireless/Kconfig" || { echo "ERROR: rtl8821au Kconfig source missing" >&2; exit 1; }
-          grep -q 'rtl8821au/' "$WORK_DIR/common/drivers/net/wireless/Makefile" || \
-            printf '\nobj-$(CONFIG_RTL8821AU) += rtl8821au/\n' >> "$WORK_DIR/common/drivers/net/wireless/Makefile"
-          grep -q 'rtl8821au/' "$WORK_DIR/common/drivers/net/wireless/Makefile" || { echo "ERROR: rtl8821au Makefile entry missing" >&2; exit 1; }
-          # cfg80211 path: the upstream Makefile only defines
-          # -DCONFIG_IOCTL_CFG80211 inside per-platform ifeq blocks (none of
-          # them ARM64-generic). Inject it via USER_EXTRA_CFLAGS so the
-          # in-tree build takes the ioctl_cfg80211.o path.
-          grep -q 'USER_EXTRA_CFLAGS.*CONFIG_IOCTL_CFG80211' "$NH_DST/Makefile" || \
-            sed -i '1i USER_EXTRA_CFLAGS += -DCONFIG_IOCTL_CFG80211 -DRTW_USE_CFG80211_STA_EVENT' "$NH_DST/Makefile"
-          grep -q 'CONFIG_IOCTL_CFG80211' "$NH_DST/Makefile" || { echo "ERROR: cfg80211 flag injection missing" >&2; exit 1; }
-          # Clang-compat: the kernel builds with -Werror and Clang does not
-          # know GCC-only -Wno-enum-int-mismatch / -Wno-stringop-overread
-          # (driver Makefile options). -Wno-unknown-warning-option makes
-          # Clang ignore unknown -Wno-* instead of erroring.
-          grep -q 'Wno-unknown-warning-option' "$NH_DST/Makefile" || \
-            sed -i '1i ccflags-y += -Wno-unknown-warning-option' "$NH_DST/Makefile"
-          grep -q 'Wno-unknown-warning-option' "$NH_DST/Makefile" || { echo "ERROR: clang-compat flag missing" >&2; exit 1; }
-          # Robust include paths: srctree-absolute, in addition to the
-          # upstream -I$(src)/... lines. Inserted right after the
-          # obj-$(CONFIG_RTL8821AU) line so they stay inside the
-          # KERNELRELEASE-gated in-tree branch.
-          grep -q 'srctree)/drivers/net/wireless/rtl8821au/include' "$NH_DST/Makefile" || \
-            sed -i '/^obj-$(CONFIG_RTL8821AU)/a ccflags-y += -I$(srctree)/drivers/net/wireless/rtl8821au/include\nccflags-y += -I$(srctree)/drivers/net/wireless/rtl8821au/platform\nccflags-y += -I$(srctree)/drivers/net/wireless/rtl8821au/hal/btc\nccflags-y += -I$(srctree)/drivers/net/wireless/rtl8821au/hal/phydm\nccflags-y += -I$(srctree)/drivers/net/wireless/rtl8821au/core/crypto' "$NH_DST/Makefile"
-          grep -q 'srctree)/drivers/net/wireless/rtl8821au/include' "$NH_DST/Makefile" || { echo "ERROR: srctree includes missing" >&2; exit 1; }
-          test -s "$NH_DST/include/drv_types.h" || { echo "ERROR: include/drv_types.h missing from driver copy" >&2; exit 1; }
-          # Upstream source fixes (fail-hard, each with its own guard):
-          # 1. rtw_recv.h pkt_to_recvframe(): uninitialized buf_star.
-          #    Sibling pkt_to_recvmem()/pkt_to_recvdata() call pkt_to_recvframe(pkt)
-          #    but ignore its result (each re-derives precv_frame anyway), so
-          #    routing the pkt argument to the dead store fixes Clang
-          #    -Wuninitialized without touching behavior.
-          grep -q 'precv_frame = rxmem_to_recvframe((unsigned char \*)buf_star);' "$NH_DST/include/rtw_recv.h" && \
-            sed -i 's|precv_frame = rxmem_to_recvframe((unsigned char \*)buf_star);|precv_frame = rxmem_to_recvframe((unsigned char *)pkt->data);|' "$NH_DST/include/rtw_recv.h"
-          grep -q 'rxmem_to_recvframe((unsigned char \*)pkt->data);' "$NH_DST/include/rtw_recv.h" || { echo "ERROR: buf_star fix not applied" >&2; exit 1; }
-          # 2. rtw_mlme_ext.h:277 uses non-standard #elseif (GCC accepts,
-          #    Clang errors). The intended branch is elif.
-          grep -q '^#elseif defined(CONFIG_CUSTOMER_EZVIZ_CHIME2)$' "$NH_DST/include/rtw_mlme_ext.h" && \
-            sed -i 's|^#elseif defined(CONFIG_CUSTOMER_EZVIZ_CHIME2)$|#elif defined(CONFIG_CUSTOMER_EZVIZ_CHIME2)|' "$NH_DST/include/rtw_mlme_ext.h"
-          grep -q '^#elif defined(CONFIG_CUSTOMER_EZVIZ_CHIME2)$' "$NH_DST/include/rtw_mlme_ext.h" || { echo "ERROR: elseif fix not applied" >&2; exit 1; }
-          # 3. rtl8812a_sreset.h:15 uses _RTL88812A_SRESET_H_ as the #ifndef
-          #    guard but defines _RTL8812A_SRESET_H_ (typo, GCC never
-          #    noticed). Clang -Wheader-guard errors. Align ifndef to the
-          #    defined macro.
-          grep -q '^#ifndef _RTL88812A_SRESET_H_$' "$NH_DST/include/rtl8812a_sreset.h" && \
-            sed -i 's|^#ifndef _RTL88812A_SRESET_H_$|#ifndef _RTL8812A_SRESET_H_|' "$NH_DST/include/rtl8812a_sreset.h"
-          grep -q '^#ifndef _RTL8812A_SRESET_H_$' "$NH_DST/include/rtl8812a_sreset.h" || { echo "ERROR: header-guard fix not applied" >&2; exit 1; }
-          # 4. rtw_mlme_ext.c Clang -Werror trio (GCC never noticed):
-          #  a. BA_starting_seqctrl used uninit when psta==NULL (line ~10349):
-          #     init to 0 at declaration (matches sibling BA_* inits).
-          grep -q 'u16.BA_starting_seqctrl;$' "$NH_DST/core/rtw_mlme_ext.c" && \
-            sed -i 's|^\tu16\tBA_starting_seqctrl;$|\tu16\tBA_starting_seqctrl = 0;|' "$NH_DST/core/rtw_mlme_ext.c"
-          grep -q 'BA_starting_seqctrl = 0;' "$NH_DST/core/rtw_mlme_ext.c" || { echo "ERROR: BA_starting_seqctrl init missing" >&2; exit 1; }
-          #  b. extraneous parens (line ~12676): single-paren.
-          grep -q 'if ((padapter->tdlsinfo.link_established == _TRUE)) {' "$NH_DST/core/rtw_mlme_ext.c" && \
-            sed -i 's|if ((padapter->tdlsinfo.link_established == _TRUE)) {|if (padapter->tdlsinfo.link_established == _TRUE) {|' "$NH_DST/core/rtw_mlme_ext.c"
-          grep -q 'if (padapter->tdlsinfo.link_established == _TRUE) {' "$NH_DST/core/rtw_mlme_ext.c" || { echo "ERROR: parens fix not applied" >&2; exit 1; }
-          #  c. back_ch/back_bw/back_ch_offset maybe-uninit when MCC off
-          #     (line ~14899): init to 0 at declaration. NOTE: no ^ anchor —
-          #     the declaration line is tab-indented inside a case block.
-          grep -q 'u8 back_ch, back_bw, back_ch_offset;$' "$NH_DST/core/rtw_mlme_ext.c" && \
-            sed -i 's|u8 back_ch, back_bw, back_ch_offset;|u8 back_ch = 0, back_bw = 0, back_ch_offset = 0;|' "$NH_DST/core/rtw_mlme_ext.c"
-          grep -q 'u8 back_ch = 0, back_bw = 0, back_ch_offset = 0;' "$NH_DST/core/rtw_mlme_ext.c" || { echo "ERROR: back_ch init missing" >&2; exit 1; }
-          # 5. -Wparentheses-equality sweep (Clang errors, GCC silent):
-          #    8 sites of if ((single-comparison)) in the tree; 4b fixed one
-          #    (rtw_mlme_ext.c:12676). All 6 files below compile in the USB
-          #    build — fix the remaining 7 mechanically, each with its guard.
-          grep -qF 'if ((str_ptr[0] != PNO_TLV_FREQ_REPEAT)) {' "$NH_DST/os_dep/linux/rtw_android.c" && \
-            sed -i 's|if ((str_ptr\[0\] != PNO_TLV_FREQ_REPEAT)) {|if (str_ptr[0] != PNO_TLV_FREQ_REPEAT) {|' "$NH_DST/os_dep/linux/rtw_android.c"
-          grep -qF 'if (str_ptr[0] != PNO_TLV_FREQ_REPEAT) {' "$NH_DST/os_dep/linux/rtw_android.c" || { echo "ERROR: paren fix missing rtw_android.c" >&2; exit 1; }
-          grep -qF 'if ((tmp[1] == NULL)) {' "$NH_DST/os_dep/linux/ioctl_mp.c" && \
-            sed -i 's|if ((tmp\[1\] == NULL)) {|if (tmp[1] == NULL) {|' "$NH_DST/os_dep/linux/ioctl_mp.c"
-          grep -qF 'if (tmp[1] == NULL) {' "$NH_DST/os_dep/linux/ioctl_mp.c" || { echo "ERROR: paren fix missing ioctl_mp.c" >&2; exit 1; }
-          grep -qF 'if ((u1Channel == 14)) {' "$NH_DST/hal/hal_mp.c" && \
-            sed -i 's|if ((u1Channel == 14)) {|if (u1Channel == 14) {|' "$NH_DST/hal/hal_mp.c"
-          grep -qF 'if (u1Channel == 14) {' "$NH_DST/hal/hal_mp.c" || { echo "ERROR: paren fix missing hal_mp.c" >&2; exit 1; }
-          grep -qF 'if ((pregpriv->wifi_spec == 1)) {' "$NH_DST/hal/hal_dm.c" && \
-            sed -i 's|if ((pregpriv->wifi_spec == 1)) {|if (pregpriv->wifi_spec == 1) {|' "$NH_DST/hal/hal_dm.c"
-          grep -qF 'if (pregpriv->wifi_spec == 1) {' "$NH_DST/hal/hal_dm.c" || { echo "ERROR: paren fix missing hal_dm.c" >&2; exit 1; }
-          grep -qF 'if ((pHalData->iqk_reg_backup[i].central_chnl != 0)) {' "$NH_DST/hal/hal_com.c" && \
-            sed -i 's|if ((pHalData->iqk_reg_backup\[i\].central_chnl != 0)) {|if (pHalData->iqk_reg_backup[i].central_chnl != 0) {|' "$NH_DST/hal/hal_com.c"
-          grep -qF 'if (pHalData->iqk_reg_backup[i].central_chnl != 0) {' "$NH_DST/hal/hal_com.c" || { echo "ERROR: paren fix missing hal_com.c" >&2; exit 1; }
-          grep -qF 'if ((pattrib->encrypt == _AES_)) {' "$NH_DST/core/rtw_security.c" && \
-            sed -i 's|if ((pattrib->encrypt == _AES_)) {|if (pattrib->encrypt == _AES_) {|' "$NH_DST/core/rtw_security.c"
-          grep -qF 'if (pattrib->encrypt == _AES_) {' "$NH_DST/core/rtw_security.c" || { echo "ERROR: paren fix missing rtw_security.c#a" >&2; exit 1; }
-          grep -qF 'if ((prxattrib->encrypt == _AES_)) {' "$NH_DST/core/rtw_security.c" && \
-            sed -i 's|if ((prxattrib->encrypt == _AES_)) {|if (prxattrib->encrypt == _AES_) {|' "$NH_DST/core/rtw_security.c"
-          grep -qF 'if (prxattrib->encrypt == _AES_) {' "$NH_DST/core/rtw_security.c" || { echo "ERROR: paren fix missing rtw_security.c#b" >&2; exit 1; }
-          # 6. Multiline parens-equality (same Clang error, EOL-open shape):
-          #    The ||/&& continuation lives inside an #if that is OFF in our
-          #    build, so after preprocessing only if ((X)) + lone ) remains.
-          #    Rule: drop the TRAILING ')' of the open line so the if paren
-          #    stays open until the lone closer (dropping the 2nd '(' instead
-          #    closes the if early and leaves the closer dangling — proven by
-          #    a full local kbuild sweep: all 157 driver objects, zero errors).
-          #    rtl8812a_phycfg.c:1807 — || inside #if (MP_DRIVER == 1);
-          #    MP_DRIVER=0 (CONFIG_MP_INCLUDED=n), guard stripped. The $ anchor
-          #    keeps the clean compound ifs at 1418-1424 (which END in '))')
-          #    from ever matching.
-          grep -qF 'if ((pHalData->bNeedIQK == _TRUE)' "$NH_DST/hal/rtl8812a/rtl8812a_phycfg.c" && \
-            sed -i 's|if ((pHalData->bNeedIQK == _TRUE)$|if (pHalData->bNeedIQK == _TRUE|' "$NH_DST/hal/rtl8812a/rtl8812a_phycfg.c"
-          grep -q 'if (pHalData->bNeedIQK == _TRUE$' "$NH_DST/hal/rtl8812a/rtl8812a_phycfg.c" && \
-            ! grep -qF 'if ((pHalData->bNeedIQK' "$NH_DST/hal/rtl8812a/rtl8812a_phycfg.c" || { echo "ERROR: paren fix missing rtl8812a_phycfg.c" >&2; exit 1; }
-          #    rtw_beamforming.c:1475 — DEAD CODE, do NOT touch: the whole file
-          #    sits inside #ifdef CONFIG_BEAMFORMING which is commented out in
-          #    autoconf.h, so the compiler never sees it (verified: no .o is
-          #    ever produced). An earlier sweep "fixed" it anyway — reverted.
-          #    usb_halinit.c:388 — same EOL-open shape, but the open line ends
-          #    with '))' (macro arg paren + if paren): drop the 2nd '(' AND the
-          #    line-trailing ')'. Guard CONFIG_USB_INTERRUPT_IN_PIPE is off.
-          grep -qF 'if ((IS_FULL_SPEED_USB' "$NH_DST/hal/rtl8812a/usb/usb_halinit.c" && \
-            sed -i 's|if ((IS_FULL_SPEED_USB(Adapter))$|if (IS_FULL_SPEED_USB(Adapter)|' "$NH_DST/hal/rtl8812a/usb/usb_halinit.c"
-          grep -q 'if (IS_FULL_SPEED_USB(Adapter)$' "$NH_DST/hal/rtl8812a/usb/usb_halinit.c" && \
-            ! grep -qF 'if ((IS_FULL_SPEED_USB' "$NH_DST/hal/rtl8812a/usb/usb_halinit.c" || { echo "ERROR: paren fix missing usb_halinit.c" >&2; exit 1; }
-          # 7. phydm_api.c sometimes-uninit (GCC silent, Clang -Werror):
-          #    reg_txagc/reg_mask unset on switch-default and RF-path-else
-          #    (phydm_get_txagc_value_for_display, ~line 3127). Init to 0 at
-          #    declaration — found by a full local kbuild sweep (all 157
-          #    driver objects, zero errors), CI never reached this file.
-          grep -q 'u32 reg_txagc;$' "$NH_DST/hal/phydm/phydm_api.c" && \
-            sed -i 's|^\tu32 reg_txagc;$|\tu32 reg_txagc = 0;|' "$NH_DST/hal/phydm/phydm_api.c"
-          grep -q 'u32 reg_mask;$' "$NH_DST/hal/phydm/phydm_api.c" && \
-            sed -i 's|^\tu32 reg_mask;$|\tu32 reg_mask = 0;|' "$NH_DST/hal/phydm/phydm_api.c"
-          grep -q 'u32 reg_txagc = 0;' "$NH_DST/hal/phydm/phydm_api.c" && \
-            grep -q 'u32 reg_mask = 0;' "$NH_DST/hal/phydm/phydm_api.c" || { echo "ERROR: phydm init missing" >&2; exit 1; }
-          # 8. Builtin-link fix: the driver ships its own AES block-cipher
-          #    copy (aes_encrypt/aes_decrypt + init/deinit in
-          #    core/crypto/aes-internal-enc.c, declared in core/crypto/aes.h)
-          #    under the same global names as lib/crypto/aes.c. As an
-          #    out-of-tree module this never collided; builtin (=y) links
-          #    both into vmlinux and ld.lld dies with 'duplicate symbol:
-          #    aes_encrypt'. Rename the driver-local family to
-          #    rtw_crypto_aes_* (free in both trees; rtw_aes_* stays
-          #    untouched). Word-boundary seds so rtw_aes_encrypt (different
-          #    symbol, different signature) never matches.
-          for AESF in core/crypto/aes.h core/crypto/aes-internal-enc.c core/crypto/aes-ccm.c core/crypto/aes-ctr.c core/crypto/aes-gcm.c core/crypto/aes-omac1.c; do
-            if grep -q '\baes_encrypt\b' "$NH_DST/$AESF" || grep -q '\baes_decrypt\b' "$NH_DST/$AESF"; then
-              sed -i 's/\<aes_encrypt/rtw_crypto_aes_encrypt/g; s/\<aes_decrypt/rtw_crypto_aes_decrypt/g' "$NH_DST/$AESF"
-            fi
-          done
-          grep -q 'rtw_crypto_aes_encrypt_init' "$NH_DST/core/crypto/aes.h" || { echo "ERROR: aes rename missing aes.h" >&2; exit 1; }
-          grep -q 'rtw_crypto_aes_encrypt_init' "$NH_DST/core/crypto/aes-internal-enc.c" || { echo "ERROR: aes rename missing aes-internal-enc.c" >&2; exit 1; }
-          ! grep -rq '\baes_encrypt\b' "$NH_DST/core/crypto/" || { echo "ERROR: bare aes_encrypt remains in driver crypto" >&2; exit 1; }
-          ! grep -rq '\baes_decrypt\b' "$NH_DST/core/crypto/" || { echo "ERROR: bare aes_decrypt remains in driver crypto" >&2; exit 1; }
-          # Fail-hard guards: driver Kconfig + USB device table + monitor flag.
-          grep -q '^config RTL8821AU$' "$NH_DST/Kconfig" || { echo "ERROR: config RTL8821AU missing from driver Kconfig" >&2; exit 1; }
-          grep -q '0x2357, 0x011F' "$NH_DST/os_dep/linux/usb_intf.c" || { echo "ERROR: USB ID 2357:011F missing from usb_intf.c" >&2; exit 1; }
-          grep -qx 'CONFIG_WIFI_MONITOR = y' "$NH_DST/Makefile" || { echo "ERROR: CONFIG_WIFI_MONITOR not y in driver Makefile" >&2; exit 1; }
-          # NetHunter kernel configs from the committed fragment
-          # arch/arm64/configs/evonix-nethunter.config (visible/auditable).
-          # Applied ephemerally on the runner copy; evonix.config untouched.
-          NH_CONFIG="$WORK_DIR/common/arch/arm64/configs/evonix.config"
-          NH_FRAG="$WORK_DIR/common/arch/arm64/configs/evonix-nethunter.config"
-          test -s "$NH_FRAG"
-          while IFS= read -r LINE || [ -n "$LINE" ]; do
-            case "$LINE" in
-              ''|'#'*) continue ;;
-              '# CONFIG_'*' is not set')
-                SYM="${LINE#'# '}"; SYM="${SYM%' is not set'}"
-                sed -i "/^${SYM}=[ym]$/d" "$NH_CONFIG"
-                grep -qx "$LINE" "$NH_CONFIG" || echo "$LINE" >> "$NH_CONFIG"
-                ;;
-              CONFIG_*'=y')
-                SYM="${LINE%'=y'}"
-                sed -i "/^# ${SYM} is not set$/d" "$NH_CONFIG"
-                grep -qx "$LINE" "$NH_CONFIG" || echo "$LINE" >> "$NH_CONFIG"
-                ;;
-              CONFIG_*'=m')
-                SYM="${LINE%'=m'}"
-                sed -i "/^# ${SYM} is not set$/d" "$NH_CONFIG"
-                sed -i "/^${SYM}=y$/d" "$NH_CONFIG"
-                grep -qx "$LINE" "$NH_CONFIG" || echo "$LINE" >> "$NH_CONFIG"
-                ;;
-              *) echo "ERROR: unexpected line in evonix-nethunter.config: $LINE" >&2; exit 1 ;;
-            esac
-          done < "$NH_FRAG"
-          # Module registration: with the stack as =m, kbuild emits 5 .kos
-          # (kbuild obj layout: net/wireless/Makefile obj-$(CONFIG_CFG80211),
-          # net/mac80211/Makefile obj-$(CONFIG_MAC80211), net/rfkill/Makefile
-          # obj-$(CONFIG_RFKILL), lib/crypto/Makefile
-          # obj-$(CONFIG_CRYPTO_LIB_ARC4) pulled by MAC80211 selects, plus the
-          # driver obj-$(CONFIG_RTL8821AU) := $(MODULE_NAME).o). Register all
-          # 5 in modules.bzl on the runner copy (ephemeral like every other
-          # NetHunter wiring; non-NetHunter builds keep the stock list) so Kleaf stages
-          # them into the dist. Driver .ko name depends on the upstream
-          # Makefile default: MODULE_NAME := 8821au when CONFIG_BT_COEXIST=y
-          # (default y), else 8811au — resolve with a fail-hard guard.
-          if grep -qx 'CONFIG_BT_COEXIST = y' "$NH_DST/Makefile"; then
-            NH_DRV_KO="8821au.ko"
-          else
-            NH_DRV_KO="8811au.ko"
-          fi
-          grep -q "MODULE_NAME := ${NH_DRV_KO%.ko}" "$NH_DST/Makefile" || { echo "ERROR: MODULE_NAME mismatch for $NH_DRV_KO" >&2; exit 1; }
-          echo "Driver module: drivers/net/wireless/rtl8821au/$NH_DRV_KO"
-          NH_MODULES_BZL="$WORK_DIR/common/modules.bzl"
-          grep -qx '    "net/vmw_vsock/vmw_vsock_virtio_transport.ko",' "$NH_MODULES_BZL" || { echo "ERROR: modules.bzl anchor entry missing" >&2; exit 1; }
-          for NH_KO in "net/wireless/cfg80211.ko" "net/mac80211/mac80211.ko" "net/rfkill/rfkill.ko" "lib/crypto/libarc4.ko" "drivers/net/wireless/rtl8821au/$NH_DRV_KO"; do
-            grep -q "\"$NH_KO\"" "$NH_MODULES_BZL" || \
-              sed -i "s|^    \"net/vmw_vsock/vmw_vsock_virtio_transport.ko\",$|    \"net/vmw_vsock/vmw_vsock_virtio_transport.ko\",\n    \"$NH_KO\",|" "$NH_MODULES_BZL"
-            grep -q "\"$NH_KO\"" "$NH_MODULES_BZL" || { echo "ERROR: $NH_KO missing from modules.bzl" >&2; exit 1; }
-          done
-          echo "modules.bzl NetHunter registration: 5/5 entries present"
-          echo "$NH_DRV_KO" > "$RUNNER_TEMP/nethunter_drv_ko.txt"
-          echo "===== NETHUNTER APPLIED ====="
-          echo "8821au pinned SHA: $NH_COMMIT"
-          echo "Driver dir: drivers/net/wireless/rtl8821au/"
-          grep -q 'source "drivers/net/wireless/rtl8821au/Kconfig"' "$WORK_DIR/common/drivers/net/wireless/Kconfig" && echo "Kconfig wiring: OK"
-          grep -q 'rtl8821au/' "$WORK_DIR/common/drivers/net/wireless/Makefile" && echo "Makefile wiring: OK"
-          echo "----- evonix.config NetHunter symbols -----"
-          grep -E '^CONFIG_(TUN|USB_GADGET|USB_CONFIGFS|USB_CONFIGFS_F_HID|USB_CONFIGFS_F_FS|USB_CONFIGFS_MASS_STORAGE|IP_NF_IPTABLES|IP_NF_NAT|BT_HCIUART|USB_SERIAL|USB_ACM|WLAN|WLAN_VENDOR_REALTEK|CFG80211|MAC80211|RFKILL|RTL8821AU)=' "$NH_CONFIG" || true
-          echo "===== END NETHUNTER APPLIED ====="
-
       - name: Apply Baseband-Guard (optional, dispatch only)
         id: bbg
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.use_bbg }}
@@ -1023,60 +764,6 @@ jobs:
           grep -qx 'CONFIG_TCP_CONG_BBR3=y' "$BBR3_CFG" || { echo "ERROR: CONFIG_TCP_CONG_BBR3=y missing from final .config ($BBR3_CFG)" >&2; exit 1; }
           grep -E '^CONFIG_TCP_CONG_BBR' "$BBR3_CFG" || true
           if [ -f "$DIST_DIR/System.map" ]; then grep -q 'bbr3' "$DIST_DIR/System.map" || { echo "ERROR: no bbr3 symbol in System.map" >&2; exit 1; }; fi
-          # NetHunter proof hardening: a dispatch that asked for NetHunter
-          # must prove the whole scope survived into the final .config. The
-          # committed fragment is the source of truth (baseline checklist +
-          # the 802.11 stack + driver), so assert every fragment line
-          # verbatim against the generated .config (BBR3 locate above).
-          if [ "${{ steps.nethunter.outcome }}" = "success" ]; then
-            NH_FRAG="$WORK_DIR/common/arch/arm64/configs/evonix-nethunter.config"
-            test -s "$NH_FRAG" || { echo "ERROR: $NH_FRAG missing" >&2; exit 1; }
-            NH_LINES=0
-            while IFS= read -r LINE || [ -n "$LINE" ]; do
-              case "$LINE" in
-                ''|'#'*) continue ;;
-                CONFIG_*=*) ;;
-                *) echo "ERROR: unexpected line in evonix-nethunter.config: $LINE" >&2; exit 1 ;;
-              esac
-              grep -qx "$LINE" "$BBR3_CFG" || { echo "ERROR: NetHunter symbol missing from final .config: $LINE" >&2; exit 1; }
-              NH_LINES=$((NH_LINES + 1))
-            done < "$NH_FRAG"
-            echo "NetHunter final-.config assert: $NH_LINES fragment lines present"
-          fi
-
-      - name: Collect NetHunter modules (optional, dispatch only)
-        id: nethunter-modules
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.use_nethunter && steps.nethunter.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          # The nethunter step registered 5 .kos in modules.bzl, so Kleaf staged
-          # them into DIST_DIR (flat layout, same as the 95/97-ko listing the
-          # Verify step prints). Collect them into a separate nethunter-modules.zip
-          # — NOT into vendor_dlkm (stays stock), NOT into modules.load
-          # (no autoload; the user insmods manually in dependency order).
-          NH_DRV_KO="8821au.ko"
-          if [ -f "$RUNNER_TEMP/nethunter_drv_ko.txt" ]; then NH_DRV_KO="$(cat "$RUNNER_TEMP/nethunter_drv_ko.txt")"; fi
-          case "$NH_DRV_KO" in 8821au.ko|8811au.ko) ;; *) echo "ERROR: unexpected driver ko: $NH_DRV_KO" >&2; exit 1 ;; esac
-          NH_STAGE="$RUNNER_TEMP/nethunter-modules"
-          rm -rf "$NH_STAGE"; mkdir -p "$NH_STAGE"
-          for KO in cfg80211.ko mac80211.ko rfkill.ko libarc4.ko "$NH_DRV_KO"; do
-            COUNT="$(find "$DIST_DIR" -name "$KO" -type f | wc -l)"
-            [ "$COUNT" -eq 1 ] || { echo "ERROR: expected 1 $KO in DIST_DIR, found $COUNT" >&2; exit 1; }
-            find "$DIST_DIR" -name "$KO" -type f -exec cp -a {} "$NH_STAGE/" \;
-            test -s "$NH_STAGE/$KO" || { echo "ERROR: $KO copy failed" >&2; exit 1; }
-            echo "staged: $KO"
-          done
-          ls -la "$NH_STAGE"
-          ( cd "$NH_STAGE" && sha256sum ./*.ko | tee modules.sha256 )
-          ( cd "$NH_STAGE" && zip -q -9 "$GITHUB_WORKSPACE/nethunter-modules.zip" ./*.ko modules.sha256 )
-          test -s "$GITHUB_WORKSPACE/nethunter-modules.zip"
-          unzip -l "$GITHUB_WORKSPACE/nethunter-modules.zip"
-          echo "===== NETHUNTER MODULES COLLECTED ====="
-          echo "driver: $NH_DRV_KO (wlan1, NOT wlan0 — onboard owns wlan0)"
-          echo "insmod order: rfkill.ko libarc4.ko cfg80211.ko mac80211.ko $NH_DRV_KO"
-          echo "bring-up: ip link set wlan1 up (IPS/LPS gate RF until up)"
-          echo "===== END NETHUNTER MODULES COLLECTED ====="
-
       - name: Save Bazel cache
         if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.use_cache) }}
         uses: actions/cache/save@v4
@@ -1224,73 +911,6 @@ jobs:
           if grep -q 'init\.tuna\|fstab\.tuna\|maguro\|toro\|tuna\|device\.name[0-9]*=[^[:space:]]' AnyKernel3/anykernel.sh; then echo "ERROR: tuna template remnant in anykernel.sh" >&2; exit 1; fi
           if grep -q '^dump_boot' AnyKernel3/anykernel.sh; then echo "ERROR: dump_boot remnant in anykernel.sh" >&2; exit 1; fi
           if grep -q '^boot_attributes' AnyKernel3/anykernel.sh; then echo "ERROR: boot_attributes remnant in anykernel.sh" >&2; exit 1; fi
-          # NetHunter in-zip payload (single-file promise): when the Collect step
-          # ran (dispatch ON build), stage its 5 .kos + modules.sha256 as
-          # AnyKernel3/nethunter-modules/ and append a BEST-EFFORT copy block to
-          # anykernel.sh. boot.img stays kernel-only (GKI split_boot, vendor
-          # ramdisk untouched); do.modules stays 0 (/system is EROFS on
-          # rodin), so the block targets /data/local/tmp/evonix-nethunter and can
-          # never abort the flash (boot is already written when it runs).
-          NH_BUNDLED=false
-          NH_DRV_KO="8821au.ko"
-          if [ -f "$RUNNER_TEMP/nethunter_drv_ko.txt" ]; then NH_DRV_KO="$(cat "$RUNNER_TEMP/nethunter_drv_ko.txt")"; fi
-          case "$NH_DRV_KO" in 8821au.ko|8811au.ko) ;; *) echo "ERROR: unexpected driver ko: $NH_DRV_KO" >&2; exit 1 ;; esac
-          NH_BUNDLE_STATUS="absent (NetHunter not requested — zip is kernel-only Image)"
-          NH_BUNDLE_SHORT="absent"
-          if [ -s "$GITHUB_WORKSPACE/nethunter-modules.zip" ] || [ -d "$RUNNER_TEMP/nethunter-modules" ]; then
-            NH_SRC="$RUNNER_TEMP/nethunter-modules"
-            if [ ! -d "$NH_SRC" ]; then
-              NH_SRC="$RUNNER_TEMP/nethunter-from-zip"
-              rm -rf "$NH_SRC"; mkdir -p "$NH_SRC"
-              unzip -q -o "$GITHUB_WORKSPACE/nethunter-modules.zip" -d "$NH_SRC"
-            fi
-            grep -qx '## end boot install' AnyKernel3/anykernel.sh
-            mkdir -p AnyKernel3/nethunter-modules
-            for KO in cfg80211.ko mac80211.ko rfkill.ko libarc4.ko "$NH_DRV_KO" modules.sha256; do
-              test -s "$NH_SRC/$KO" || { echo "ERROR: NetHunter payload missing: $NH_SRC/$KO" >&2; exit 1; }
-              cp -a "$NH_SRC/$KO" AnyKernel3/nethunter-modules/
-            done
-            ( cd AnyKernel3/nethunter-modules && sha256sum -c modules.sha256 ) || { echo "ERROR: NetHunter payload sha256 mismatch" >&2; exit 1; }
-            ls -la AnyKernel3/nethunter-modules
-            cat >> AnyKernel3/anykernel.sh <<'NHEOF'
-          # EVONIX NetHunter modules (bundled payload — best-effort, never aborts:
-          # the boot.img above is already flashed when this runs).
-          if [ -d "$AKHOME/nethunter-modules" ]; then
-            ui_print " " "  -> EVONIX NetHunter modules found, staging to /data/local/tmp/evonix-nethunter";
-            if mkdir -p /data/local/tmp/evonix-nethunter 2>/dev/null; then
-              NH_OK=true;
-              for KO in rfkill.ko libarc4.ko cfg80211.ko mac80211.ko 8821au.ko 8811au.ko modules.sha256; do
-                if [ -f "$AKHOME/nethunter-modules/$KO" ]; then
-                  cp -af "$AKHOME/nethunter-modules/$KO" /data/local/tmp/evonix-nethunter/ 2>/dev/null || NH_OK=false;
-                fi;
-              done;
-              chmod 644 /data/local/tmp/evonix-nethunter/*.ko 2>/dev/null || NH_OK=false;
-              if [ "$NH_OK" = true ]; then
-                ui_print "  -> staged: insmod rfkill libarc4 cfg80211 mac80211 8821au/8811au, then: ip link set wlan1 up";
-              else
-                ui_print "  -> staging incomplete (boot is flashed) — push nethunter-modules manually via adb";
-              fi;
-              unset NH_OK KO;
-            else
-              ui_print "  -> /data not writable (boot is flashed) — push nethunter-modules manually via adb";
-            fi;
-          fi;
-          NHEOF
-            grep -qF 'evonix-nethunter' AnyKernel3/anykernel.sh
-            grep -qx 'do.modules=0' AnyKernel3/anykernel.sh
-            NH_BUNDLED=true
-            NH_BUNDLE_STATUS="bundled (nethunter-modules/: 5 .ko + modules.sha256 -> /data/local/tmp/evonix-nethunter; insmod rfkill libarc4 cfg80211 mac80211 $NH_DRV_KO; wlan1, ip link set wlan1 up)"
-            NH_BUNDLE_SHORT="bundled"
-            echo "===== NETHUNTER MODULES BUNDLED INTO AK3 ZIP ====="
-            echo "driver: $NH_DRV_KO (wlan1, NOT wlan0 — onboard owns wlan0)"
-            echo "payload: AnyKernel3/nethunter-modules/ (5 .ko + modules.sha256)"
-            echo "copy destination: /data/local/tmp/evonix-nethunter (best-effort, never aborts)"
-            echo "insmod order: rfkill.ko libarc4.ko cfg80211.ko mac80211.ko $NH_DRV_KO"
-            echo "bring-up: ip link set wlan1 up (IPS/LPS gate RF until up)"
-            echo "===== END NETHUNTER MODULES BUNDLED ====="
-          else
-            echo "NetHunter not requested — AK3 zip unchanged (kernel-only Image, no nethunter-modules/)"
-          fi
           # Direct-flashable staging: the artifact itself IS the flashable tree.
           # upload-artifact re-zips `path`, so STAGE holds the AK3 layout at
           # top level (META-INF/anykernel.sh/Image/banner) plus the BuildInfo
@@ -1311,7 +931,6 @@ jobs:
           DS_PIN="${{ steps.ds.outputs.ds_commit }}"
           NM_PIN="${{ steps.nm.outputs.nm_commit }}"
           NTSYNC_PIN="${{ steps.ntsync.outputs.ntsync_commit }}"
-          NH_PIN="${{ steps.nethunter.outputs.nethunter_commit }}"
           BBG_PIN="${{ steps.bbg.outputs.bbg_commit }}"
           SUSFS_PIN="${{ steps.susfs.outputs.susfs_commit }}"
           # SUSFS always runs (no `if:` on susfs): an empty pin means the
@@ -1332,8 +951,6 @@ jobs:
           if [ "${NM_PIN}" != "n/a" ]; then NM_STATUS="enabled ($NM_PIN)"; fi
           NTSYNC_STATUS="disabled"; [ -n "$NTSYNC_PIN" ] || NTSYNC_PIN="n/a"
           if [ "${NTSYNC_PIN}" != "n/a" ]; then NTSYNC_STATUS="enabled ($NTSYNC_PIN)"; fi
-          NH_STATUS="disabled"; [ -n "$NH_PIN" ] || NH_PIN="n/a"
-          if [ "${NH_PIN}" != "n/a" ]; then NH_STATUS="enabled ($NH_PIN)"; fi
           BBG_STATUS="disabled"; [ -n "$BBG_PIN" ] || BBG_PIN="n/a"
           if [ "${BBG_PIN}" != "n/a" ]; then
             BBG_ALLOW="${{ steps.bbg.outputs.bbg_allowlist }}"; BBG_ALLOW="${BBG_ALLOW:-generic}"
@@ -1349,9 +966,7 @@ jobs:
           IN_DS="${{ inputs.use_ds }}"; IN_DS="${IN_DS:-false}"
           IN_NM="${{ inputs.use_nomount }}"; IN_NM="${IN_NM:-false}"
           IN_NTSYNC="${{ inputs.use_ntsync }}"; IN_NTSYNC="${IN_NTSYNC:-false}"
-          IN_NH="${{ inputs.use_nethunter }}"; IN_NH="${IN_NH:-false}"
           IN_BBG="${{ inputs.use_bbg }}"; IN_BBG="${IN_BBG:-false}"
-          NH_OUTCOME="${{ steps.nethunter.outcome }}"; NH_OUTCOME="${NH_OUTCOME:-skipped}"
           STAGE="evonix-artifact"
           rm -rf "$STAGE"; mkdir -p "$STAGE"
           cp -a AnyKernel3/. "$STAGE/"
@@ -1367,16 +982,13 @@ jobs:
           - Droidspaces: $DS_STATUS
           - NoMount: $NM_STATUS
           - NTSync: $NTSYNC_STATUS
-          - NetHunter: $NH_STATUS
-          - NetHunter bundle: $NH_BUNDLE_STATUS
           - Baseband-Guard: $BBG_STATUS
           - AnyKernel3: $AK3_COMMIT (master @ osm0sis/AnyKernel3)
           - AnyKernel3 tools: $AK3_TOOLS_COMMIT (arm64-tools @ osm0sis/AnyKernel3, AArch64)
           - Toolchain: Clang 23.0.1 (android build 16311247, r614150) + ThinLTO + AutoFDO
           - Build date: $BUILD_DATE
-          - Inputs: release_type=$IN_REL, use_cache=$IN_CACHE, use_ds=$IN_DS, use_nomount=$IN_NM, use_ntsync=$IN_NTSYNC, use_nethunter=$IN_NH, use_bbg=$IN_BBG
+          - Inputs: release_type=$IN_REL, use_cache=$IN_CACHE, use_ds=$IN_DS, use_nomount=$IN_NM, use_ntsync=$IN_NTSYNC, use_bbg=$IN_BBG
           - SUSFS pin source: $([ "$SUSFS_FALLBACK" = "true" ] && echo "last known-good fallback" || echo "floating gki-android15-6.6 tip")
-          - NetHunter proof: IN_NH=$IN_NH, steps.nethunter.outcome=$NH_OUTCOME, nethunter_commit=${NH_PIN:-n/a}
           - kernel.string: $KSTRING
           - Image: $IMG_SIZE bytes, sha256 $IMG_SHA
           - Artifact: $BASE.zip (direct-flashable — AK3 top level + this BuildInfo, no inner zip)
@@ -1389,17 +1001,6 @@ jobs:
           for ENTRY in 'META-INF/' 'anykernel.sh' 'Image' 'banner' "BuildInfo-$BASE.md" 'Image.sha256'; do
             grep -q "$ENTRY" <<<"$ZIP_LIST" || { echo "ERROR: staged artifact missing entry: $ENTRY" >&2; exit 1; }
           done
-          if [ "$NH_BUNDLED" = true ]; then
-            for WENTRY in 'nethunter-modules/' 'nethunter-modules/8821au.ko' 'nethunter-modules/8811au.ko' 'nethunter-modules/cfg80211.ko' 'nethunter-modules/mac80211.ko' 'nethunter-modules/rfkill.ko' 'nethunter-modules/libarc4.ko' 'nethunter-modules/modules.sha256'; do
-              case "$WENTRY" in
-                "nethunter-modules/$NH_DRV_KO") ;;
-                'nethunter-modules/8821au.ko'|'nethunter-modules/8811au.ko') continue ;;
-              esac
-              grep -q "$WENTRY" <<<"$ZIP_LIST" || { echo "ERROR: staged artifact missing NetHunter entry: $WENTRY" >&2; exit 1; }
-            done
-          else
-            if grep -q 'nethunter-modules/' <<<"$ZIP_LIST"; then echo "ERROR: unexpected nethunter-modules/ in OFF/push build" >&2; exit 1; fi
-          fi
           rm -f "_verify_$BASE.zip"
           # English-only build summary: config matrix → artifact result.
           {
@@ -1407,9 +1008,9 @@ jobs:
             echo ""
             echo "Event: ${{ github.event_name }} | Branch: ${{ github.ref_name }}"
             echo ""
-            echo "| inputs (use_ds/use_nomount/use_ntsync/use_nethunter/use_bbg/use_cache/release_type) | Result |"
+            echo "| inputs (use_ds/use_nomount/use_ntsync/use_bbg/use_cache/release_type) | Result |"
             echo "|---|---|"
-            echo "| $IN_DS / $IN_NM / $IN_NTSYNC / $IN_NH / $IN_BBG / $IN_CACHE / $IN_REL | 🗜️ $BASE.zip — direct-flashable, Image $IMG_SIZE bytes, sha256 \`${IMG_SHA:0:16}…\` |"
+            echo "| $IN_DS / $IN_NM / $IN_NTSYNC / $IN_BBG / $IN_CACHE / $IN_REL | 🗜️ $BASE.zip — direct-flashable, Image $IMG_SIZE bytes, sha256 \`${IMG_SHA:0:16}…\` |"
             echo ""
             echo "| Pin | Value |"
             echo "|---|---|"
@@ -1418,7 +1019,6 @@ jobs:
             echo "| Droidspaces | \`$DS_STATUS\` |"
             echo "| NoMount | \`$NM_STATUS\` |"
             echo "| NTSync | \`$NTSYNC_STATUS\` |"
-            echo "| NetHunter (RTL8821AU) | \`$NH_STATUS / bundle: $NH_BUNDLE_SHORT\` |"
             echo "| Baseband-Guard | \`$BBG_STATUS\` |"
             echo "| AnyKernel3 | \`${AK3_COMMIT:-n/a}\` |"
             if [ "$IN_BBG" = "true" ]; then
@@ -1485,12 +1085,6 @@ jobs:
             [ -n "$NTSYNC_PIN" ] || NTSYNC_PIN="$(git ls-remote https://github.com/WildKernels/kernel_patches.git refs/heads/main | awk '{print $1; exit}')"
             NTSYNC_STATUS="enabled ($NTSYNC_PIN)"
           fi
-          NH_PIN="${{ needs.build.outputs.nethunter_commit }}"
-          NH_STATUS="disabled"
-          if [ "${{ inputs.use_nethunter }}" = "true" ]; then
-            [ -n "$NH_PIN" ] || NH_PIN="$(git ls-remote https://github.com/morrownr/8821au-20210708.git refs/heads/main | awk '{print $1; exit}')"
-            NH_STATUS="enabled ($NH_PIN)"
-          fi
           BBG_PIN="${{ needs.build.outputs.bbg_commit }}"
           BBG_STATUS="disabled"
           if [ "${{ inputs.use_bbg }}" = "true" ]; then
@@ -1530,7 +1124,6 @@ jobs:
           - Droidspaces: $DS_STATUS
           - NoMount: $NM_STATUS
           - NTSync: $NTSYNC_STATUS
-          - NetHunter: $NH_STATUS
           - Baseband-Guard: $BBG_STATUS
           - Toolchain: Clang 23.0.1 (android build 16311247, r614150) + ThinLTO + AutoFDO
           - Device: Poco X7 Pro (rodin)

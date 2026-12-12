@@ -554,6 +554,15 @@ jobs:
           ( cd "$WORK_DIR/common" && "$NM_SETUP" "$NM_COMMIT" )
           [ "$(git -C "$WORK_DIR/common/NoMount" rev-parse HEAD)" = "$NM_COMMIT" ] || { echo "NoMount pin mismatch" >&2; exit 1; }
           test -L "$WORK_DIR/common/fs/nomount" || { echo "ERROR: fs/nomount symlink missing" >&2; exit 1; }
+          # 6.6 builtin builds never define MODULE, so mod_kobj_parent_backup is
+          # declared but unreferenced and -Werror,-Wunused-variable kills the
+          # object. Guard the declaration exactly like upstream guards its uses.
+          NM_SRC="$WORK_DIR/common/fs/nomount/nomount.c"
+          if grep -qx 'static struct kobject \*mod_kobj_parent_backup;' "$NM_SRC"; then
+            sed -i '/^static struct kobject \*mod_kobj_parent_backup;$/i #ifdef MODULE' "$NM_SRC"
+            sed -i '/^static struct kobject \*mod_kobj_parent_backup;$/a #endif' "$NM_SRC"
+            echo "guarded mod_kobj_parent_backup behind MODULE for the builtin build"
+          fi
           # NoMount kernel configs from the committed fragment
           # arch/arm64/configs/evonix-nm.config (visible/auditable).
           # Applied ephemerally on the runner copy; evonix.config untouched.

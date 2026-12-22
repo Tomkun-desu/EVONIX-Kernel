@@ -1,0 +1,58 @@
+name: EVONIX Daily Build
+
+# Daily rolling build + release with the latest floating sources for both
+# flavors (HOS + COS). Dispatches build-evonix.yml with every feature toggle
+# enabled and release_type=Release; the build workflow replaces each flavor's
+# rolling evonix-<flavor>-latest release.
+
+permissions:
+  actions: write
+  contents: read
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: evonix-daily-dispatch
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        branch:
+          - hyperos/ksu-susfs
+          - coloros/ksu-susfs
+    steps:
+      - name: Dispatch build-evonix.yml (Release, all floating flags)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_BRANCH: ${{ matrix.branch }}
+        run: |
+          set -euo pipefail
+          python3 - "$TARGET_BRANCH" > "$RUNNER_TEMP/dispatch.json" <<'PY'
+          import json, sys
+          print(json.dumps({
+              "ref": sys.argv[1],
+              "inputs": {
+                  "release_type": "Release",
+                  "use_cache": "true",
+                  "use_ds": "true",
+                  "use_nomount": "true",
+                  "use_ntsync": "true",
+                  "use_bbg": "true",
+                  "susfs_pin": "",
+              },
+          }))
+          PY
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/build-evonix.yml/dispatches" \
+            --data-binary @"$RUNNER_TEMP/dispatch.json"
+          echo "Dispatched EVONIX build on $TARGET_BRANCH (Release, all flags, floating)"

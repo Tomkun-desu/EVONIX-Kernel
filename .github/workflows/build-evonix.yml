@@ -1064,7 +1064,7 @@ jobs:
           path: evonix-artifact
           merge-multiple: true
 
-      - name: Create GitHub release (auto tag evonix-vN)
+      - name: Create rolling GitHub release (evonix-<flavor>-latest)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1114,14 +1114,20 @@ jobs:
             SUSFS_NOTE="$SUSFS_VER ($SUSFS_PIN, floating gki-android15-6.6 tip @ simonpunk/susfs4ksu)"
           fi
           KEXTRA="$(grep -m1 '^EXTRAVERSION' Makefile | awk '{print $3}')"
-          mapfile -t TAGS < <(gh api --paginate "repos/${{ github.repository }}/tags?per_page=100" --jq '.[].name' 2>/dev/null | grep -E '^evonix-v[0-9]+$' || true)
-          MAX=0
-          for T in ${TAGS[@]:-}; do
-            N="${T#evonix-v}"
-            if [[ "$N" =~ ^[0-9]+$ && "$N" -gt "$MAX" ]]; then MAX="$N"; fi
-          done
-          TAG="evonix-v$((MAX + 1))"
-          echo "Tag: $TAG (branch $BRANCH @ ${COMMIT:0:12})"
+          case "$KEXTRA" in
+            *-HOS-*) FLAVOR="hos" ;;
+            *-COS-*) FLAVOR="cos" ;;
+            *) FLAVOR="$(printf '%s' "${BRANCH%%/*}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9._-')" ;;
+          esac
+          [ -n "$FLAVOR" ] || FLAVOR="unknown"
+          TAG="evonix-${FLAVOR}-latest"
+          echo "Rolling tag: $TAG (branch $BRANCH @ ${COMMIT:0:12})"
+          # Rolling release: remove the previous release + tag for this flavor
+          # before publishing the fresh one (same rolling-latest model).
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --cleanup-tag --yes || true
+          fi
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" >/dev/null 2>&1 || true
           cat > "BuildInfo-$TAG.md" <<EOF
           # EVONIX $TAG
           - Branch: $BRANCH
@@ -1137,13 +1143,10 @@ jobs:
           - Toolchain: Clang 23.0.1 (android build 16311247, r614150) + ThinLTO + AutoFDO
           - Device: Poco X7 Pro (rodin)
           EOF
-          CREATE_ARGS=(--title "EVONIX $TAG ($BRANCH)" --notes-file "BuildInfo-$TAG.md")
+          TITLE="EVONIX ${FLAVOR^^} (${BRANCH}) @ ${COMMIT:0:12}"
+          CREATE_ARGS=(--title "$TITLE" --notes-file "BuildInfo-$TAG.md" --target "$COMMIT")
           if [ "${{ inputs.release_type }}" = "Pre-Release" ]; then CREATE_ARGS+=(--prerelease); fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --notes-file "BuildInfo-$TAG.md"
-          else
-            gh release create "$TAG" "${CREATE_ARGS[@]}"
-          fi
+          gh release create "$TAG" "${CREATE_ARGS[@]}"
           # The artifact payload is the raw AK3 tree (direct-flashable, no
           # inner zip). Re-zip it here into the versioned release zip.
           ls -la evonix-artifact/

@@ -61,6 +61,7 @@ jobs:
     timeout-minutes: 180
     outputs:
       ksu_sha: ${{ steps.ksu-latest.outputs.ksu_sha }}
+      ksu_ver: ${{ steps.ksu-latest.outputs.ksu_ver }}
       susfs_commit: ${{ steps.susfs.outputs.susfs_commit }}
       susfs_ver: ${{ steps.susfs.outputs.susfs_ver }}
       susfs_fallback: ${{ steps.susfs.outputs.susfs_fallback }}
@@ -161,6 +162,14 @@ jobs:
           done
           git -C KernelSU-Next checkout -B dev-susfs "$KSU_TIP"
           [ "$(git -C KernelSU-Next rev-parse HEAD)" = "$KSU_TIP" ] || { echo "KernelSU-Next pin mismatch" >&2; exit 1; }
+          # Match KernelSU-Next Kbuild's version math (kernel/Kbuild):
+          # 30000 + rev-list --count of merge-base(HEAD, origin/dev).
+          KSU_BASE="$(git -C KernelSU-Next merge-base HEAD refs/remotes/origin/dev 2>/dev/null || true)"
+          [ -n "$KSU_BASE" ] || KSU_BASE="$(git -C KernelSU-Next rev-parse HEAD)"
+          KSU_VER="$((30000 + $(git -C KernelSU-Next rev-list --count "$KSU_BASE")))"
+          [[ "$KSU_VER" =~ ^[0-9]+$ ]] || { echo "ERROR: could not compute KernelSU-Next version" >&2; exit 1; }
+          echo "KernelSU-Next version: $KSU_VER"
+          echo "ksu_ver=$KSU_VER" >> "$GITHUB_OUTPUT"
           test -d drivers/kernelsu
 
       - name: Apply SUSFS floating (tip of gki-android15-6.6)
@@ -475,11 +484,12 @@ jobs:
           # push builds never take this path, and evonix.config itself is
           # NOT touched (fragment is applied ephemerally on the runner copy).
           # (Same resolve-then-verify pattern as KernelSU-Next above.)
-          DS_COMMIT="$(git ls-remote https://github.com/ravindu644/Droidspaces-OSS.git refs/heads/main | awk '{print $1; exit}')"
+          # Droidspaces-OSS active development is on dev; main lags behind.
+          DS_COMMIT="$(git ls-remote https://github.com/ravindu644/Droidspaces-OSS.git refs/heads/dev | awk '{print $1; exit}')"
           [[ "$DS_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: could not resolve Droidspaces-OSS tip" >&2; exit 1; }
           echo "Droidspaces-OSS tip: $DS_COMMIT"
           echo "ds_commit=$DS_COMMIT" >> "$GITHUB_OUTPUT"
-          for i in 1 2 3 4 5; do git clone --depth=1 https://github.com/ravindu644/Droidspaces-OSS.git "$RUNNER_TEMP/Droidspaces-OSS" && break || sleep 5; done
+          for i in 1 2 3 4 5; do git clone --depth=1 --branch dev https://github.com/ravindu644/Droidspaces-OSS.git "$RUNNER_TEMP/Droidspaces-OSS" && break || sleep 5; done
           [ -d "$RUNNER_TEMP/Droidspaces-OSS/.git" ] || { echo "ERROR: Droidspaces-OSS clone failed" >&2; exit 1; }
           git -C "$RUNNER_TEMP/Droidspaces-OSS" fetch --depth=1 origin "$DS_COMMIT"
           git -C "$RUNNER_TEMP/Droidspaces-OSS" checkout "$DS_COMMIT"
@@ -937,6 +947,8 @@ jobs:
           # step failed to publish ksu_sha — fail hard, never ship unknown KSU.
           # (DS/NM are optional/conditional: empty there is valid, handled below.)
           [ -n "$KSU_PIN" ] || { echo "ERROR: KSU_PIN is empty (ksu_sha missing)" >&2; exit 1; }
+          KSU_VER="${{ steps.ksu-latest.outputs.ksu_ver }}"
+          [ -n "$KSU_VER" ] || { echo "ERROR: KSU_VER is empty (ksu_ver missing)" >&2; exit 1; }
           DS_PIN="${{ steps.ds.outputs.ds_commit }}"
           NM_PIN="${{ steps.nm.outputs.nm_commit }}"
           NTSYNC_PIN="${{ steps.ntsync.outputs.ntsync_commit }}"
@@ -985,7 +997,7 @@ jobs:
           - Branch: ${{ github.ref_name }}
           - Commit: $GITHUB_SHA (short: $SHORT_SHA)
           - Kernel: 6.6.$KVER ($KEXTRA)
-          - KernelSU-Next: $KSU_PIN (dev-susfs @ pershoot/KernelSU-Next)
+          - KernelSU-Next: $KSU_PIN ($KSU_VER, dev-susfs @ pershoot/KernelSU-Next)
           - SUSFS: $SUSFS_NOTE
           - SUSFS preinit hooks: ${{ steps.susfs.outputs.susfs_preinit }} (tiann-style preinit API vs KernelSU-Next)
           - Droidspaces: $DS_STATUS
@@ -1023,7 +1035,7 @@ jobs:
             echo ""
             echo "| Pin | Value |"
             echo "|---|---|"
-            echo "| KSU-Next | \`${KSU_PIN:-n/a}\` |"
+            echo "| KSU-Next | \`${KSU_PIN:-n/a}\` (${KSU_VER:-n/a}) |"
             echo "| SUSFS | \`$SUSFS_VER ($SUSFS_PIN)\` |"
             echo "| Droidspaces | \`$DS_STATUS\` |"
             echo "| NoMount | \`$NM_STATUS\` |"
@@ -1076,10 +1088,12 @@ jobs:
           # build time); fallback to live tip resolve if the output is empty.
           KSU_PIN="${{ needs.build.outputs.ksu_sha }}"
           [ -n "$KSU_PIN" ] || KSU_PIN="$(git ls-remote https://github.com/pershoot/KernelSU-Next.git refs/heads/dev-susfs | awk '{print $1; exit}')"
+          KSU_VER="${{ needs.build.outputs.ksu_ver }}"
+          [ -n "$KSU_VER" ] || KSU_VER="unknown"
           DS_PIN="${{ needs.build.outputs.ds_commit }}"
           DS_STATUS="disabled"
           if [ "${{ inputs.use_ds }}" = "true" ]; then
-            [ -n "$DS_PIN" ] || DS_PIN="$(git ls-remote https://github.com/ravindu644/Droidspaces-OSS.git refs/heads/main | awk '{print $1; exit}')"
+            [ -n "$DS_PIN" ] || DS_PIN="$(git ls-remote https://github.com/ravindu644/Droidspaces-OSS.git refs/heads/dev | awk '{print $1; exit}')"
             DS_STATUS="enabled ($DS_PIN)"
           fi
           NM_PIN="${{ needs.build.outputs.nm_commit }}"
@@ -1133,7 +1147,7 @@ jobs:
           - Branch: $BRANCH
           - Commit: $COMMIT
           - Kernel: 6.6.x ($KEXTRA)
-          - KernelSU-Next: $KSU_PIN (latest dev-susfs @ pershoot/KernelSU-Next)
+          - KernelSU-Next: $KSU_PIN ($KSU_VER, latest dev-susfs @ pershoot/KernelSU-Next)
           - SUSFS: $SUSFS_NOTE
           - SUSFS preinit hooks: ${{ needs.build.outputs.susfs_preinit }} (tiann-style preinit API vs KernelSU-Next)
           - Droidspaces: $DS_STATUS
